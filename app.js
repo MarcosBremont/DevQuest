@@ -68,6 +68,26 @@ const HARDWARE_LEVELS = [
   { id: 'hardware-2', title: 'Misiones de diagnóstico', xp: 180 }
 ];
 
+/* Categorías de la tabla de clasificación: una por cada módulo de lenguaje
+   más "Hardware" (que también otorga XP aunque no sea un módulo del
+   dashboard). Se reutiliza para armar las pestañas y para decidir qué
+   niveles cuentan al calcular el XP de cada categoría. */
+const LEADERBOARD_CATEGORIES = [
+  ...MODULES.map((m) => ({ id: m.id, title: m.title, icon: m.icon })),
+  { id: 'hardware', title: 'Hardware', icon: '🔧' }
+];
+function categoryLevels(categoryId) {
+  if (categoryId === 'hardware') return HARDWARE_LEVELS;
+  const module = MODULES.find((m) => m.id === categoryId);
+  return module ? module.levels : [];
+}
+function computeCategoryXp(progress, categoryId) {
+  return categoryLevels(categoryId).reduce(
+    (sum, l) => (progress.completedLevels.includes(l.id) ? sum + l.xp : sum),
+    0
+  );
+}
+
 
 /* ==========================================================================
    3. INSIGNIAS (BADGES)
@@ -1573,6 +1593,30 @@ function pushProgressToCloud(progress) {
     dqlog('pushProgressToCloud() ERROR:', err && err.code, err);
     console.warn('DevQuest: no se pudo sincronizar el progreso con la nube.', err);
   });
+  pushLeaderboardEntry(progress);
+}
+
+/* Sube (o actualiza) la entrada pública de este usuario en la colección
+   "leaderboard", con el XP por categoría, para que la tabla de
+   clasificación de otros jugadores la pueda leer. Es un documento aparte
+   de "users/{uid}" (que es privado) para no exponer ahí el resto del
+   progreso; solo viaja el nombre a mostrar y los totales por categoría.
+   No se usa el email completo como nombre público por privacidad: si no
+   hay displayName (login con email/contraseña, no con Google), se usa
+   solo la parte antes de la @. */
+function pushLeaderboardEntry(progress) {
+  if (!state.firebaseReady || !state.user) return;
+  const fb = window.DevQuestFirebase;
+  const user = state.user;
+  const displayName = user.displayName || (user.email ? user.email.split('@')[0] : 'Jugador');
+  const ref = fb.doc(fb.db, 'leaderboard', user.uid);
+  const data = { displayName, updatedAt: fb.serverTimestamp() };
+  LEADERBOARD_CATEGORIES.forEach((cat) => { data[cat.id] = computeCategoryXp(progress, cat.id); });
+  dqlog('pushLeaderboardEntry() subiendo entrada de clasificación para', displayName, data);
+  fb.setDoc(ref, data, { merge: true }).catch((err) => {
+    dqlog('pushLeaderboardEntry() ERROR:', err && err.code, err);
+    console.warn('DevQuest: no se pudo actualizar la tabla de clasificación.', err);
+  });
 }
 
 /* ---- Pantalla de cuenta: perfil si hay sesión, formulario si no ---- */
@@ -1794,12 +1838,99 @@ function handleSignOut() {
 }
 
 /* ==========================================================================
+   10b. TABLA DE CLASIFICACIÓN (ranking global por categoría)
+   Lee la colección pública "leaderboard" (ver pushLeaderboardEntry más
+   arriba). La lectura no requiere sesión iniciada: cualquiera puede ver el
+   ranking, pero solo aparece en él quien haya iniciado sesión alguna vez
+   (los invitados no suben datos a la nube).
+   ========================================================================== */
+let leaderboardActiveCategory = LEADERBOARD_CATEGORIES[0].id;
+
+function renderLeaderboardScreen(categoryId) {
+  leaderboardActiveCategory = categoryId || leaderboardActiveCategory;
+  const container = document.getElementById('leaderboard-container');
+
+  const tabsHtml = LEADERBOARD_CATEGORIES.map((cat) => `
+    <button type="button" class="leaderboard-tab${cat.id === leaderboardActiveCategory ? ' is-active' : ''}" data-category="${cat.id}">
+      <span>${cat.icon}</span> ${escapeHtml(cat.title)}
+    </button>
+  `).join('');
+
+  container.innerHTML = `
+    <div class="leaderboard-tabs">${tabsHtml}</div>
+    <div id="leaderboard-results" class="card leaderboard-results"><p class="leaderboard-status">Cargando…</p></div>
+  `;
+
+  container.querySelectorAll('.leaderboard-tab').forEach((btn) => {
+    btn.addEventListener('click', () => renderLeaderboardScreen(btn.dataset.category));
+  });
+
+  loadLeaderboardCategory(leaderboardActiveCategory);
+}
+
+async function loadLeaderboardCategory(categoryId) {
+  const resultsEl = document.getElementById('leaderboard-results');
+  if (!resultsEl) return; // el usuario ya cambió de pantalla
+
+  if (!state.firebaseReady) {
+    resultsEl.innerHTML = `<p class="leaderboard-status">La tabla de clasificación no está disponible ahora mismo (sin conexión, o el servicio todavía no ha cargado).</p>`;
+    return;
+  }
+
+  const fb = window.DevQuestFirebase;
+  try {
+    const q = fb.query(fb.collection(fb.db, 'leaderboard'), fb.orderBy(categoryId, 'desc'), fb.limit(20));
+    const snap = await withTimeout(fb.getDocs(q), 8000, 'lectura de la tabla de clasificación');
+
+    // Si mientras cargaba se cambió de categoría (u otra pantalla), no pisamos esa vista.
+    if (categoryId !== leaderboardActiveCategory || !document.getElementById('leaderboard-results')) return;
+
+    const entries = [];
+    snap.forEach((doc) => entries.push({ uid: doc.id, ...doc.data() }));
+
+    if (entries.length === 0) {
+      resultsEl.innerHTML = `<p class="leaderboard-status">Todavía nadie tiene puntaje en esta categoría. ¡Sé el primero completando un nivel con sesión iniciada!</p>`;
+      return;
+    }
+
+    const meIncluded = state.user && entries.some((e) => e.uid === state.user.uid);
+    const rowsHtml = entries.map((entry, i) => {
+      const rank = i + 1;
+      const rankLabel = rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : rank;
+      const isMe = state.user && entry.uid === state.user.uid;
+      return `
+        <div class="leaderboard-row${isMe ? ' is-me' : ''}">
+          <span class="leaderboard-rank">${rankLabel}</span>
+          <span class="leaderboard-name">${escapeHtml(entry.displayName || 'Jugador')}${isMe ? ' <span class="leaderboard-you-tag">Tú</span>' : ''}</span>
+          <span class="leaderboard-xp">${entry[categoryId] || 0} XP</span>
+        </div>
+      `;
+    }).join('');
+
+    const meNote = (state.user && !meIncluded)
+      ? `<p class="leaderboard-status leaderboard-me-note">Todavía no estás en el top 20 de esta categoría. ¡Seguí sumando XP!</p>`
+      : '';
+    const guestNote = !state.user
+      ? `<p class="leaderboard-status leaderboard-me-note">Inicia sesión para que tu progreso aparezca acá.</p>`
+      : '';
+
+    resultsEl.innerHTML = `<div class="leaderboard-list">${rowsHtml}</div>${meNote}${guestNote}`;
+  } catch (err) {
+    console.warn('DevQuest: no se pudo cargar la tabla de clasificación.', err);
+    if (categoryId === leaderboardActiveCategory && document.getElementById('leaderboard-results')) {
+      resultsEl.innerHTML = `<p class="leaderboard-status">No se pudo cargar la tabla de clasificación. Inténtalo de nuevo más tarde.</p>`;
+    }
+  }
+}
+
+/* ==========================================================================
    11. INICIALIZACIÓN
    ========================================================================== */
 function wireStaticEvents() {
   document.getElementById('btn-start').addEventListener('click', enterApp);
   document.getElementById('btn-badges').addEventListener('click', () => { renderBadges(); goTo('achievements'); });
   document.getElementById('btn-hardware').addEventListener('click', () => { renderHardwareScreen(); goTo('hardware'); });
+  document.getElementById('btn-leaderboard').addEventListener('click', () => { renderLeaderboardScreen(); goTo('leaderboard'); });
   document.getElementById('btn-account').addEventListener('click', () => {
     dqlog('Clic en el icono de cuenta. state.user =', state.user ? state.user.email : null, '| state.firebaseReady =', state.firebaseReady);
     renderAccountScreen();
