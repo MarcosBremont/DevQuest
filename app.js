@@ -1088,7 +1088,7 @@ function renderQuizExercise(level, container) {
     }
 
     const letters = ['A', 'B', 'C', 'D'];
-    const optionsHtml = q.options.map((opt, i) => `
+    const optionsHtml = shuffleArray(q.options).map((opt, i) => `
       <button type="button" class="option-btn" data-value="${escapeHtml(opt)}">
         <span class="option-letter">${letters[i]}</span><span>${escapeHtml(opt)}</span>
       </button>`).join('');
